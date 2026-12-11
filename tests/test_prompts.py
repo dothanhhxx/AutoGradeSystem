@@ -133,10 +133,12 @@ def test_v2_prompt_flagged_vs_not_flagged():
     p_unflagged = g._build_prompt("", "Q?", "R.", "S.", m_case3, routing={"flagged": False})
     assert "- Routing: Not flagged" in p_unflagged
     assert "Flagged for teacher review" not in p_unflagged.split("Requirements")[0]
+    assert '"teacher_note": ""' in p_unflagged
 
     p_flagged = g._build_prompt("", "Q?", "R.", "S.", m_case3, routing={"d2_flagged": True, "d3_flagged": True})
     assert "- Routing: Flagged for teacher review (largest criterion gaps: logic 0.81 vs grammar 0.18; coverage 1.00 vs semantic 0.73)" in p_flagged
     assert "semantic=0.73, coverage=1.00, grammar=0.18, formality=1.00, logic=0.81, max_contradiction=0.02" in p_flagged
+    assert '"teacher_note": "brief neutral note for teacher citing the criterion gaps"' in p_flagged
 
 
 def test_parse_llm_response_with_and_without_teacher_note():

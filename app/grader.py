@@ -654,8 +654,10 @@ Output JSON:
         if is_flagged:
             gaps = routing.get("criterion_gaps") or self._top_criterion_gaps(metrics, top_k=2)
             routing_line = f"Flagged for teacher review (largest criterion gaps: {'; '.join(gaps)})"
+            teacher_note_placeholder = "brief neutral note for teacher citing the criterion gaps"
         else:
             routing_line = "Not flagged"
+            teacher_note_placeholder = ""
 
         prompt = f'''<|im_start|>system
 You are a grading assistant. Output ONLY valid JSON. The grade and label below are final; do not change or re-grade them.
@@ -683,7 +685,7 @@ Requirements for your response:
 6. Output ONLY valid JSON.
 
 Output JSON:
-{{"tags": {tags_json}, "explanation": "specific explanation referencing student answer", "suggestion": "specific improvement advice", "teacher_note": ""}}
+{{"tags": {tags_json}, "explanation": "specific explanation referencing student answer", "suggestion": "specific improvement advice", "teacher_note": "{teacher_note_placeholder}"}}
 <|im_end|>
 <|im_start|>assistant
 {{"tags": {tags_json}, "explanation": "'''
