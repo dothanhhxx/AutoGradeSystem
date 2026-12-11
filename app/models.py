@@ -109,6 +109,7 @@ class LLMFeedback:
     tags: List[str] = field(default_factory=list)
     explanation: str = ""
     suggestion: str = ""
+    teacher_note: str = ""
     raw_response: str = ""
     parse_success: bool = False
 
@@ -161,6 +162,7 @@ class GradingResult:
                 tags=feedback_data.get("tags", []),
                 explanation=feedback_data.get("explanation", ""),
                 suggestion=feedback_data.get("suggestion", ""),
+                teacher_note=feedback_data.get("teacher_note", ""),
                 raw_response=feedback_data.get("raw_response", ""),
                 parse_success=feedback_data.get("parse_success", False)
             )

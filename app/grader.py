@@ -64,6 +64,11 @@ class HybridASAGGrader:
     ISSUE_TAGS = ["Missing Concepts", "Factual Error", "Logical Error", 
                   "Vague Expression", "Grammar Error", "Off-Topic", "Incomplete"]
     ALL_TAGS = CORRECTNESS_TAGS + ISSUE_TAGS
+    _LABEL_TO_TAG = {
+        "correct": "Correct",
+        "partial": "Partially Correct",
+        "incorrect": "Incorrect",
+    }
     
     def __init__(self, config: GraderConfig = None, verbose: bool = True):
         """
@@ -514,14 +519,73 @@ class HybridASAGGrader:
     # =========================================================================
     # REASONING LAYER (QWEN2)
     # =========================================================================
-    
-    def _build_prompt(self, 
-                      context: str,
-                      question: str,
-                      reference: str,
-                      student: str,
-                      metrics: MetricScores) -> str:
-        """Build optimized prompt for Qwen2."""
+
+    def _grade_to_label(self, grade: float) -> str:
+        """Map a 0-100 numeric grade to a 3-way label using config.label_thresholds."""
+        t_partial, t_correct = self.config.label_thresholds
+        if grade >= t_correct:
+            return "correct"
+        if grade >= t_partial:
+            return "partial"
+        return "incorrect"
+
+    def _v2_tags(self, metrics: MetricScores) -> Tuple[List[str], str]:
+        """Build V2 tags whose correctness label strictly matches metrics.final_grade."""
+        label = self._grade_to_label(metrics.final_grade)
+        correctness_tag = self._LABEL_TO_TAG[label]
+        tags = [correctness_tag]
+        if label == "correct":
+            return tags, label
+
+        d = metrics.logic_details or {}
+        max_c = max(d.get("contradiction", 0.0), d.get("backward_contradiction", 0.0))
+        if metrics.semantic_score < self.THRESHOLDS["semantic_off_topic"]:
+            tags.append("Off-Topic")
+        if max_c > self.THRESHOLDS["contradiction_high"]:
+            tags.append("Logical Error")
+            if metrics.semantic_score >= self.THRESHOLDS["semantic_off_topic"]:
+                tags.append("Factual Error")
+        elif metrics.logic_score < self.THRESHOLDS["logic_error"] and "Off-Topic" not in tags:
+            tags.append("Factual Error")
+        if metrics.missing_keywords and (
+            metrics.coverage_score < self.THRESHOLDS["coverage_missing"]
+            or len(metrics.missing_keywords) >= 2
+        ):
+            tags.append("Missing Concepts")
+        if metrics.grammar_score < self.THRESHOLDS["grammar_good"]:
+            tags.append("Grammar Error")
+        return tags, label
+
+    @staticmethod
+    def _top_criterion_gaps(metrics: MetricScores, top_k: int = 2) -> List[str]:
+        """Return the top_k largest pairwise criterion gaps (D2 detector gap pairs)."""
+        scores = {
+            "semantic": metrics.semantic_score,
+            "coverage": metrics.coverage_score,
+            "grammar": metrics.grammar_score,
+            "formality": metrics.formality_score,
+            "logic": metrics.logic_score,
+        }
+        pairs = [
+            ("coverage", "logic"),
+            ("semantic", "logic"),
+            ("coverage", "semantic"),
+            ("grammar", "logic"),
+        ]
+        ranked = sorted(pairs, key=lambda p: abs(scores[p[0]] - scores[p[1]]), reverse=True)
+        out = []
+        for a, b in ranked[:top_k]:
+            hi, lo = (a, b) if scores[a] >= scores[b] else (b, a)
+            out.append(f"{hi} {scores[hi]:.2f} vs {lo} {scores[lo]:.2f}")
+        return out
+
+    def _build_prompt_v1(self,
+                         context: str,
+                         question: str,
+                         reference: str,
+                         student: str,
+                         metrics: MetricScores) -> str:
+        """Build V1 (VNICT prototype) prompt for Qwen2 — preserved byte-for-byte."""
         missing_list = ", ".join(metrics.missing_keywords[:3]) if metrics.missing_keywords else "None"
         
         tags, correctness = self._assign_tags(metrics)
@@ -564,12 +628,99 @@ Output JSON:
 <|im_start|>assistant
 {{"tags": {tags_json}, "explanation": "'''
         return prompt
+
+    def _build_prompt_v2(self,
+                         context: str,
+                         question: str,
+                         reference: str,
+                         student: str,
+                         metrics: MetricScores,
+                         routing: Optional[Dict] = None) -> str:
+        """Build V2 evidence-grounded prompt with locked grade, V2 label, criterion scores, and routing."""
+        missing_list = ", ".join(metrics.missing_keywords[:3]) if metrics.missing_keywords else "None"
+        tags, label = self._v2_tags(metrics)
+        tags_json = json.dumps(tags)
+
+        d = metrics.logic_details or {}
+        max_c = max(d.get("contradiction", 0.0), d.get("backward_contradiction", 0.0))
+
+        is_flagged = bool(
+            routing and (
+                routing.get("flagged")
+                or routing.get("d2_flagged")
+                or routing.get("d3_flagged")
+            )
+        )
+        if is_flagged:
+            gaps = routing.get("criterion_gaps") or self._top_criterion_gaps(metrics, top_k=2)
+            routing_line = f"Flagged for teacher review (largest criterion gaps: {'; '.join(gaps)})"
+        else:
+            routing_line = "Not flagged"
+
+        prompt = f'''<|im_start|>system
+You are a grading assistant. Output ONLY valid JSON. The grade and label below are final; do not change or re-grade them.
+<|im_end|>
+<|im_start|>user
+Provide specific, evidence-grounded feedback for this student answer.
+
+Question: "{question[:200]}"
+Reference Answer: "{reference[:300]}"
+Student Answer: "{student[:300]}"
+
+Analysis:
+- Final grade: {metrics.final_grade:.2f}/100 (locked; do not change or re-grade)
+- Label: {label}
+- Criterion scores: semantic={metrics.semantic_score:.2f}, coverage={metrics.coverage_score:.2f}, grammar={metrics.grammar_score:.2f}, formality={metrics.formality_score:.2f}, logic={metrics.logic_score:.2f}, max_contradiction={max_c:.2f}
+- Missing Keywords: {missing_list}
+- Routing: {routing_line}
+
+Requirements for your response:
+1. The grade and label are final; your explanation must be consistent with them.
+2. Use the criterion scores as evidence (e.g., low logic score or high max_contradiction -> point to the contradicting statement).
+3. explanation: Explain what is wrong or right, referencing specific parts of the student's answer.
+4. suggestion: Give specific advice on how to improve.
+5. teacher_note: If Routing says "Flagged for teacher review", write a brief neutral note for the teacher citing the criterion gaps (never accuse the student in explanation or suggestion). If Routing says "Not flagged", set teacher_note to "".
+6. Output ONLY valid JSON.
+
+Output JSON:
+{{"tags": {tags_json}, "explanation": "specific explanation referencing student answer", "suggestion": "specific improvement advice", "teacher_note": ""}}
+<|im_end|>
+<|im_start|>assistant
+{{"tags": {tags_json}, "explanation": "'''
+        return prompt
+
+    def _build_prompt(self, 
+                      context: str,
+                      question: str,
+                      reference: str,
+                      student: str,
+                      metrics: MetricScores,
+                      routing: Optional[Dict] = None) -> str:
+        """Build prompt for Qwen2 according to config.prompt_version ('v1' or 'v2')."""
+        if getattr(self.config, "prompt_version", "v1") == "v2":
+            return self._build_prompt_v2(context, question, reference, student, metrics, routing=routing)
+        return self._build_prompt_v1(context, question, reference, student, metrics)
     
-    def _parse_llm_response(self, response: str, metrics: MetricScores = None) -> LLMFeedback:
+    def _parse_llm_response(self,
+                            response: str,
+                            metrics: MetricScores = None,
+                            expected_tags: Optional[List[str]] = None) -> LLMFeedback:
         """Parse JSON response with robust fallback."""
         feedback = LLMFeedback(raw_response=response)
         max_explanation = self.config.max_explanation_length
         max_suggestion = self.config.max_suggestion_length
+        max_teacher_note = getattr(self.config, "max_teacher_note_length", 400)
+
+        def _apply_parsed(data: Dict) -> LLMFeedback:
+            if expected_tags is not None:
+                feedback.tags = list(expected_tags)
+            else:
+                feedback.tags = self._validate_tags(data.get("tags", []), metrics)
+            feedback.explanation = str(data.get("explanation", ""))[:max_explanation]
+            feedback.suggestion = str(data.get("suggestion", ""))[:max_suggestion]
+            feedback.teacher_note = str(data.get("teacher_note", ""))[:max_teacher_note]
+            feedback.parse_success = True
+            return feedback
         
         try:
             response = response.strip()
@@ -583,39 +734,41 @@ Output JSON:
             response = response.strip()
             
             if not response.startswith('{'):
-                tags, correctness = self._assign_tags(metrics) if metrics else (["Partially Correct"], "Partially Correct")
+                if expected_tags is not None:
+                    tags = list(expected_tags)
+                else:
+                    tags, _ = self._assign_tags(metrics) if metrics else (["Partially Correct"], "Partially Correct")
                 tags_json = json.dumps(tags)
                 
                 if '"suggestion"' in response or "'suggestion'" in response:
                     reconstructed = '{"tags": ' + tags_json + ', "explanation": "' + response
-                    
-                    try:
-                        reconstructed = reconstructed.replace("'", '"')
-                        reconstructed = re.sub(r',\s*}', '}', reconstructed)
-                        
-                        last_brace = reconstructed.rfind('}')
-                        if last_brace != -1:
-                            reconstructed = reconstructed[:last_brace + 1]
-                        
-                        data = json.loads(reconstructed)
-                        feedback.tags = self._validate_tags(data.get("tags", []), metrics)
-                        feedback.explanation = str(data.get("explanation", ""))[:max_explanation]
-                        feedback.suggestion = str(data.get("suggestion", ""))[:max_suggestion]
-                        feedback.parse_success = True
-                        return feedback
-                    except:
-                        pass
+                    last_brace = reconstructed.rfind('}')
+                    if last_brace != -1:
+                        reconstructed = reconstructed[:last_brace + 1]
+                    for candidate in (
+                        reconstructed,
+                        re.sub(r',\s*}', '}', reconstructed),
+                        re.sub(r',\s*}', '}', reconstructed.replace("'", '"')),
+                    ):
+                        try:
+                            data = json.loads(candidate)
+                            return _apply_parsed(data)
+                        except (json.JSONDecodeError, TypeError):
+                            pass
                 
                 exp_match = re.search(r'^([^"]+)', response)
-                sug_match = re.search(r'"suggestion"\s*:\s*"([^"]+)"', response)
+                sug_match = re.search(r'"suggestion"\s*:\s*"([^"]*)"', response)
+                note_match = re.search(r'"teacher_note"\s*:\s*"([^"]*)"', response)
                 
                 if exp_match:
                     explanation = exp_match.group(1).strip().rstrip('",')
                     suggestion = sug_match.group(1) if sug_match else ""
+                    teacher_note = note_match.group(1) if note_match else ""
                     
-                    feedback.tags = self._validate_tags([], metrics)
+                    feedback.tags = list(expected_tags) if expected_tags is not None else self._validate_tags([], metrics)
                     feedback.explanation = explanation[:max_explanation]
                     feedback.suggestion = suggestion[:max_suggestion]
+                    feedback.teacher_note = teacher_note[:max_teacher_note]
                     feedback.parse_success = True
                     return feedback
             
@@ -624,19 +777,16 @@ Output JSON:
             
             if start_idx != -1 and end_idx != -1 and end_idx > start_idx:
                 json_str = response[start_idx:end_idx + 1]
-                
-                json_str = json_str.replace("'", '"')
-                json_str = re.sub(r',\s*}', '}', json_str)
-                json_str = re.sub(r',\s*]', ']', json_str)
-                json_str = re.sub(r'"\s*\n\s*"', '" "', json_str)
-                
-                data = json.loads(json_str)
-                
-                raw_tags = data.get("tags", [])
-                feedback.tags = self._validate_tags(raw_tags, metrics)
-                feedback.explanation = str(data.get("explanation", ""))[:max_explanation]
-                feedback.suggestion = str(data.get("suggestion", ""))[:max_suggestion]
-                feedback.parse_success = True
+                cleaned = re.sub(r',\s*}', '}', json_str)
+                cleaned = re.sub(r',\s*]', ']', cleaned)
+                cleaned = re.sub(r'"\s*\n\s*"', '" "', cleaned)
+                for candidate in (json_str, cleaned, cleaned.replace("'", '"')):
+                    try:
+                        data = json.loads(candidate)
+                        return _apply_parsed(data)
+                    except (json.JSONDecodeError, TypeError):
+                        pass
+                feedback = self._generate_fallback_feedback(response, metrics)
             else:
                 feedback = self._generate_fallback_feedback(response, metrics)
                 
@@ -743,11 +893,15 @@ Output JSON:
                           question: str,
                           reference: str,
                           student: str,
-                          metrics: MetricScores) -> LLMFeedback:
+                          metrics: MetricScores,
+                          routing: Optional[Dict] = None) -> LLMFeedback:
         """Generate feedback using Qwen2. Falls back to rule-based feedback if LLM is skipped."""
         # Guard: if skip_llm is True, reasoning_model and reasoning_tokenizer are never loaded
         if self.config.skip_llm or not hasattr(self, 'reasoning_tokenizer') or self.reasoning_tokenizer is None:
-            tags, explanation = self._assign_tags(metrics)
+            if getattr(self.config, "prompt_version", "v1") == "v2":
+                tags, explanation = self._v2_tags(metrics)
+            else:
+                tags, explanation = self._assign_tags(metrics)
             return LLMFeedback(
                 tags=tags,
                 explanation=explanation,
@@ -756,14 +910,15 @@ Output JSON:
                 raw_response="[LLM skipped — rule-based fallback]"
             )
 
-        prompt = self._build_prompt(context, question, reference, student, metrics)
+        prompt = self._build_prompt(context, question, reference, student, metrics, routing=routing)
+        expected_tags = self._v2_tags(metrics)[0] if getattr(self.config, "prompt_version", "v1") == "v2" else None
         
         with torch.no_grad():
             inputs = self.reasoning_tokenizer(
                 prompt,
                 return_tensors="pt",
                 truncation=True,
-                max_length=800
+                max_length=1024
             ).to(self.device)
             
             outputs = self.reasoning_model.generate(
@@ -779,7 +934,7 @@ Output JSON:
                 skip_special_tokens=True
             )
         
-        return self._parse_llm_response(response, metrics)
+        return self._parse_llm_response(response, metrics, expected_tags=expected_tags)
     
     # =========================================================================
     # MAIN GRADING METHOD
@@ -791,7 +946,8 @@ Output JSON:
         question: str,
         reference: str,
         student: str,
-        weights: Dict[str, float] = None
+        weights: Dict[str, float] = None,
+        routing: Optional[Dict] = None
     ) -> GradingResult:
         """
         Grade a student answer against a reference answer.
@@ -862,7 +1018,7 @@ Output JSON:
         self._log("\nGenerating feedback with Qwen2...")
         
         result.feedback = self.generate_feedback(
-            context, question, reference, student, result.metrics
+            context, question, reference, student, result.metrics, routing=routing
         )
         
         self._log("Grading complete!\n")

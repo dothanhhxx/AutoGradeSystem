@@ -9,7 +9,7 @@ This module contains all configurable settings including:
 """
 
 from dataclasses import dataclass, field
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 import os
 import torch
 
@@ -96,6 +96,14 @@ class GraderConfig:
     max_new_tokens: int = 500
     max_explanation_length: int = 500
     max_suggestion_length: int = 400
+    max_teacher_note_length: int = 400
+
+    # Prompt / V2 settings
+    # prompt_version: "v1" keeps the original VNICT prototype prompt byte-for-byte;
+    # "v2" passes locked grade, V2 dev-threshold label, 5 criterion scores, and routing flag.
+    prompt_version: str = "v1"
+    # Label thresholds (t_partial, t_correct) on 0-100 scale for V2 label assignment
+    label_thresholds: Tuple[float, float] = (45.0, 75.0)
     
     # Keyword settings
     keyword_similarity_threshold: float = 0.50
